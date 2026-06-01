@@ -1,247 +1,266 @@
-# Contributing & Extension Guide
+# terraform-aws-vpc-wireguard-lab
 
-This document describes how to extend the project beyond its current scope.
-The baseline deploys a single WireGuard peer and a single NGINX instance.
-The extensions below are independent — apply any combination of them.
+A production-pattern AWS infrastructure lab built entirely with Terraform. Deploys a private VPC with a WireGuard VPN server as the only entry point — no application server is publicly reachable.
 
 ---
 
-## Table of Contents
+## Architecture
 
-1. [Adding more WireGuard peers](#1-adding-more-wireguard-peers)
-2. [Restricting SSH access to a known IP](#2-restricting-ssh-access-to-a-known-ip)
-3. [High-availability WireGuard across multiple AZs](#3-high-availability-wireguard-across-multiple-azs)
-4. [HTTPS with ACM and an Application Load Balancer](#4-https-with-acm-and-an-application-load-balancer)
-5. [Remote state with S3 and DynamoDB](#5-remote-state-with-s3-and-dynamodb)
-6. [Structuring the project as Terraform modules](#6-structuring-the-project-as-terraform-modules)
-7. [Code style conventions](#7-code-style-conventions)
-
----
-
-## 1. Adding more WireGuard peers
-
-Each WireGuard peer needs its own `[Peer]` block in `/etc/wireguard/wg0.conf` and a unique
-IP in the `10.8.0.0/24` VPN subnet.
-
-**Option A — Extend the user_data template**
-
-Add variables for a list of peer public keys:
-
-```hcl
-# variables.tf
-variable "wireguard_peers" {
-  description = "Map of peer name → WireGuard public key and VPN IP."
-  type = map(object({
-    public_key  = string
-    allowed_ips = string   # e.g. "10.8.0.3/32"
-  }))
-  default = {}
-}
+```
+Your Laptop (10.8.0.2)
+        │
+        │  WireGuard tunnel (UDP 51820, encrypted)
+        ▼
+┌─────────────────────────────────────────────────────┐
+│  VPC  10.0.0.0/16  (eu-west-1)                      │
+│                                                     │
+│  ┌──────────────────────────────────────────────┐   │
+│  │  Public Subnets (10.0.0.0/24 - 10.0.2.0/24) │   │
+│  │                                              │   │
+│  │  ┌─────────────────┐     ┌───────────────┐  │   │
+│  │  │  WireGuard EC2  │     │  NAT Gateway  │  │   │
+│  │  │  (VPN entry)    │     │               │  │   │
+│  │  └────────┬────────┘     └───────────────┘  │   │
+│  └───────────┼──────────────────────────────────┘   │
+│              │ IP forwarding + NAT masquerade        │
+│  ┌───────────┼──────────────────────────────────┐   │
+│  │  Private Subnets (10.0.10.0/24-10.0.12.0/24)│   │
+│  │           ▼                                  │   │
+│  │  ┌─────────────────┐                         │   │
+│  │  │   NGINX EC2     │                         │   │
+│  │  │  (Docker:80)    │                         │   │
+│  │  │  No public IP   │                         │   │
+│  │  └─────────────────┘                         │   │
+│  └──────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────┘
 ```
 
-Then generate peer blocks in `main.tf` using `templatefile()`:
-
-```hcl
-# wg0.conf.tftpl
-%{ for name, peer in peers ~}
-[Peer]
-# ${name}
-PublicKey = ${peer.public_key}
-AllowedIPs = ${peer.allowed_ips}
-
-%{ endfor ~}
-```
-
-```hcl
-user_data = templatefile("wg0.conf.tftpl", {
-  server_private_key = "..."   # still generated on the server
-  peers              = var.wireguard_peers
-})
-```
-
-**Option B — Post-provisioning via SSM or Ansible**
-
-Keep `user_data` minimal and use AWS Systems Manager Run Command or an Ansible playbook
-to push additional peer blocks after the server is running. This avoids replacing the
-instance every time the peer list changes.
+**Traffic flow:** Laptop → WireGuard VPN (public subnet) → NGINX (private subnet) → Docker → port 80
 
 ---
 
-## 2. Restricting SSH access to a known IP
+## What this project demonstrates
 
-The current WireGuard security group allows SSH from `0.0.0.0/0`.
-Lock this down to your workstation IP before putting the project in a shared AWS account:
+- **Infrastructure as Code** — full AWS stack in Terraform, one-command deploy and destroy
+- **AWS Networking** — VPC design, subnet tiers, IGW, NAT Gateway, route tables, security groups
+- **Terraform modules** — community module (`terraform-aws-modules/vpc`) replacing 15+ raw resources
+- **Security design** — zero public exposure on app server, VPN-only access, least-privilege security groups
+- **Linux networking** — IP forwarding, iptables NAT masquerade, routing tables
+- **Docker** — container deployment via cloud-init `user_data`, restart policies, port mapping
+- **WireGuard VPN** — key exchange, peer configuration, macOS client setup
 
-```hcl
-# variables.tf
-variable "admin_cidr_block" {
-  description = "CIDR allowed SSH access to the WireGuard server. Example: \"203.0.113.10/32\"."
-  type        = string
-}
+---
+
+## Prerequisites
+
+| Tool | Install | Verify |
+|---|---|---|
+| Terraform ≥ 1.5 | [terraform.io](https://developer.hashicorp.com/terraform/install) | `terraform -v` |
+| AWS CLI v2 | [aws.amazon.com](https://docs.aws.amazon.com/cli/latest/userguide/install-cliv2.html) | `aws sts get-caller-identity` |
+| WireGuard tools | `brew install wireguard-tools` | `wg --version` |
+| SSH key pair | see step 1 below | `ls ~/.ssh/vpc-demo-key*` |
+
+AWS credentials must be configured (`aws configure`) with permissions to create VPC, EC2, and IAM resources.
+
+---
+
+## Project structure
+
+```
+terraform-aws-vpc-wireguard-lab/
+├── main.tf                   # VPC module + EC2 + security groups
+├── variables.tf              # Input variables
+├── outputs.tf                # Output values
+├── providers.tf              # AWS provider + Terraform version lock
+├── terraform.tfvars.example  # Example variable values (copy to terraform.tfvars)
+├── .gitignore                # Excludes state files, secrets, and lock files
+├── README.md                 # This file
+└── CONTRIBUTING.md           # Extension guide
 ```
 
-```hcl
-# main.tf — replace the SSH ingress rule in aws_security_group.wireguard
-ingress {
-  description = "SSH from admin workstation only"
-  from_port   = 22
-  to_port     = 22
-  protocol    = "tcp"
-  cidr_blocks = [var.admin_cidr_block]
-}
-```
-
-Alternatively, remove the SSH rule entirely once the WireGuard tunnel is operational and
-use Session Manager (SSM) to connect without opening port 22 at all.
-
 ---
 
-## 3. High-availability WireGuard across multiple AZs
+## Usage
 
-The current design is a single point of failure: if the WireGuard EC2 terminates, VPN
-access is lost. A resilient architecture uses an Auto Scaling Group (ASG) with a target
-capacity of 1 plus a Network Load Balancer (NLB) in front of it.
-
-Key changes required:
-
-- Replace `aws_instance.wireguard` with `aws_autoscaling_group` (desired=1, min=1, max=1).
-- Create an `aws_lb` (type = `network`) and an `aws_lb_target_group` for UDP/51820.
-- Store the WireGuard server private key in **AWS Secrets Manager** or **SSM Parameter
-  Store** (SecureString) so replacement instances always boot with the same key.
-  The client configuration does not change when the server instance is replaced.
-- Associate an **Elastic IP** with the NLB static IP, or use a Route 53 ALIAS record
-  pointing to the NLB DNS name, so the client endpoint is stable.
-
----
-
-## 4. HTTPS with ACM and an Application Load Balancer
-
-To expose NGINX over HTTPS instead of plain HTTP:
-
-1. Register or import a certificate in **AWS Certificate Manager (ACM)**.
-2. Deploy an **Application Load Balancer** (ALB) in the public subnets.
-3. Add an HTTPS listener (port 443) that forwards to a target group containing the NGINX
-   instance on port 80.
-4. Update the NGINX security group to allow port 80 from the ALB security group only
-   (remove the VPC-wide ingress rule).
-5. Optionally add an HTTP → HTTPS redirect listener on port 80.
-
-Terraform resources needed: `aws_lb`, `aws_lb_listener`, `aws_lb_target_group`,
-`aws_lb_target_group_attachment`, `aws_acm_certificate`, `aws_acm_certificate_validation`.
-
----
-
-## 5. Remote state with S3 and DynamoDB
-
-Local state (`terraform.tfstate`) is unsuitable for teams or CI/CD pipelines because it
-cannot be shared and provides no locking.
-
-**Step 1** — Create the backend resources (do this once, outside of this repo, or with a
-separate Terraform root module):
+### Step 1 — Generate SSH and WireGuard keys
 
 ```bash
-aws s3api create-bucket --bucket my-tf-state-bucket --region eu-west-1 \
-  --create-bucket-configuration LocationConstraint=eu-west-1
-aws s3api put-bucket-versioning --bucket my-tf-state-bucket \
-  --versioning-configuration Status=Enabled
-aws dynamodb create-table --table-name tf-state-lock \
-  --attribute-definitions AttributeName=LockID,AttributeType=S \
-  --key-schema AttributeName=LockID,KeyType=HASH \
-  --billing-mode PAY_PER_REQUEST
+# SSH key for EC2 access
+ssh-keygen -t ed25519 -f ~/.ssh/vpc-demo-key -C "vpc-demo"
+
+# WireGuard key pair for your client
+wg genkey | tee ~/.ssh/mac-private.key | wg pubkey > ~/.ssh/mac-public.key
 ```
 
-**Step 2** — Add a `backend` block to `providers.tf`:
+### Step 2 — Clone and initialise
 
-```hcl
-terraform {
-  backend "s3" {
-    bucket         = "my-tf-state-bucket"
-    key            = "aws-vpc-project/terraform.tfstate"
-    region         = "eu-west-1"
-    dynamodb_table = "tf-state-lock"
-    encrypt        = true
-  }
-  required_providers {
-    aws = {
-      source  = "hashicorp/aws"
-      version = "~> 5.0"
-    }
-  }
-}
+```bash
+git clone https://github.com/alberayman/terraform-aws-vpc-wireguard-lab.git
+cd terraform-aws-vpc-wireguard-lab
+terraform init
 ```
 
-**Step 3** — Run `terraform init` to migrate local state to S3.
+`terraform init` downloads the `terraform-aws-modules/vpc` community module automatically.
+
+### Step 3 — Deploy
+
+```bash
+terraform apply -var="mac_public_key=$(cat ~/.ssh/mac-public.key)"
+```
+
+Type `yes` when prompted. Deployment takes approximately 3 minutes — the NAT Gateway is the slowest resource.
+
+Expected outputs:
+
+```
+nginx_private_ip    = "10.0.10.x"
+private_subnets     = ["subnet-...", "subnet-...", "subnet-..."]
+public_subnets      = ["subnet-...", "subnet-...", "subnet-..."]
+vpc_id              = "vpc-..."
+wireguard_public_ip = "x.x.x.x"
+```
+
+### Step 4 — Configure WireGuard client (macOS)
+
+Fetch the server's public key:
+
+```bash
+ssh -i ~/.ssh/vpc-demo-key ec2-user@<wireguard_public_ip>
+sudo cat /etc/wireguard/server-public.key
+```
+
+Create the client config:
+
+```bash
+sudo bash -c "cat > /etc/wireguard/wg0.conf << EOF
+[Interface]
+PrivateKey = $(cat ~/.ssh/mac-private.key)
+Address = 10.8.0.2/24
+DNS = 8.8.8.8
+
+[Peer]
+PublicKey = <server-public-key>
+Endpoint = <wireguard_public_ip>:51820
+AllowedIPs = 10.8.0.0/24, 10.0.0.0/16
+PersistentKeepalive = 25
+EOF"
+```
+
+Connect:
+
+```bash
+sudo wg-quick up wg0
+```
+
+Verify the tunnel:
+
+```bash
+sudo wg show
+# Look for: latest handshake: X seconds ago
+```
+
+### Step 5 — Verify NGINX
+
+Open your browser and navigate to:
+
+```
+http://<nginx_private_ip>
+```
+
+You should see the NGINX welcome page. The server is only reachable through the VPN — try disconnecting WireGuard and the page will stop loading.
+
+### Step 6 — Disconnect VPN
+
+```bash
+sudo wg-quick down wg0
+```
 
 ---
 
-## 6. Structuring the project as Terraform modules
+## Variables
 
-As the project grows, split resources into reusable child modules:
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `region` | `string` | `eu-west-1` | AWS region to deploy into |
+| `project_name` | `string` | `vpc-demo` | Prefix applied to all resource names and tags |
+| `mac_public_key` | `string` | — | WireGuard public key of your client machine |
 
-```
-.
-├── main.tf              # Root module — calls child modules
-├── variables.tf
-├── outputs.tf
-├── providers.tf
-└── modules/
-    ├── vpc/             # VPC, subnets, IGW, NAT GW, route tables
-    │   ├── main.tf
-    │   ├── variables.tf
-    │   └── outputs.tf
-    ├── wireguard/       # EC2, security group, key pair
-    │   ├── main.tf
-    │   ├── variables.tf
-    │   └── outputs.tf
-    └── nginx/           # EC2, security group
-        ├── main.tf
-        ├── variables.tf
-        └── outputs.tf
-```
-
-The root `main.tf` then becomes a thin orchestrator:
-
-```hcl
-module "vpc" {
-  source       = "./modules/vpc"
-  project_name = var.project_name
-  region       = var.region
-}
-
-module "wireguard" {
-  source          = "./modules/wireguard"
-  project_name    = var.project_name
-  vpc_id          = module.vpc.vpc_id
-  public_subnet_id = module.vpc.public_subnet_ids[0]
-  mac_public_key  = var.mac_public_key
-}
-
-module "nginx" {
-  source           = "./modules/nginx"
-  project_name     = var.project_name
-  vpc_id           = module.vpc.vpc_id
-  private_subnet_id = module.vpc.private_subnet_ids[0]
-}
-```
+Copy `terraform.tfvars.example` to `terraform.tfvars` and fill in your values. The `terraform.tfvars` file is excluded from git via `.gitignore`.
 
 ---
 
-## 7. Code style conventions
+## Outputs
 
-Follow these conventions when submitting changes:
+| Name | Description |
+|---|---|
+| `vpc_id` | ID of the created VPC |
+| `public_subnets` | List of public subnet IDs (3 across 3 AZs) |
+| `private_subnets` | List of private subnet IDs (3 across 3 AZs) |
+| `nginx_private_ip` | Private IP of the NGINX EC2 instance |
+| `wireguard_public_ip` | Public IP of the WireGuard VPN server |
 
-- **One resource per logical concern.** Keep networking, compute, and security group
-  resources in separate clearly labelled sections within `main.tf`, or split into separate
-  files (`networking.tf`, `compute.tf`, `security_groups.tf`) when the file exceeds ~200
-  lines.
-- **All variables must have a `description`.** Terraform will warn on plan if missing.
-- **All outputs must have a `description`.** Required for module consumers.
-- **Use `terraform fmt`** before committing. The canonical formatter prevents noise in
-  diffs.
-- **Use `terraform validate`** to catch syntax errors before opening a PR.
-- **Prefer `count` for homogeneous resources** (same type, same config) and `for_each`
-  for heterogeneous maps (different names or CIDRs per item).
-- **Never hardcode AMI IDs or AZ names.** Use `data` sources so the configuration
-  remains portable across regions.
-- **Tag every resource** with at minimum `Name` and, optionally, `Environment` and
-  `ManagedBy = "terraform"`.
+---
+
+## Security notes
+
+| Decision | Reason |
+|---|---|
+| NGINX EC2 has no public IP | Not reachable from the internet under any circumstance |
+| NGINX security group locked to VPC CIDR | Only resources inside the VPC can reach port 80 or 22 |
+| WireGuard is the only entry point | All application access goes through an authenticated encrypted tunnel |
+| `source_dest_check = false` on WireGuard EC2 | Required for packet forwarding — AWS drops forwarded packets by default |
+| ICMP not open on NGINX | Not required for HTTP; use `curl` for connectivity testing |
+| SSH on WireGuard open to `0.0.0.0/0` | Acceptable for a lab — lock to your IP or use SSM in production (see CONTRIBUTING.md) |
+
+---
+
+## Cost estimate
+
+These resources incur charges while running:
+
+| Resource | Approximate cost |
+|---|---|
+| NAT Gateway | ~$0.045/hr + $0.045/GB data |
+| WireGuard EC2 (t2.micro) | Free tier eligible / ~$0.013/hr |
+| NGINX EC2 (t2.micro) | Free tier eligible / ~$0.013/hr |
+| Elastic IP (attached to NAT) | Free while attached |
+
+**Always destroy resources when not in use.**
+
+---
+
+## Cleanup
+
+```bash
+# Disconnect VPN first
+sudo wg-quick down wg0
+
+# Destroy all AWS resources
+terraform destroy -var="mac_public_key=$(cat ~/.ssh/mac-public.key)"
+```
+
+All 28 resources will be removed. Verify in the AWS console that no VPC or EC2 instances remain.
+
+---
+
+## Extending this project
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for guides on:
+
+- Adding multiple WireGuard peers
+- Locking SSH to a specific IP
+- High-availability WireGuard with an ASG and NLB
+- HTTPS with ACM and an Application Load Balancer
+- Remote Terraform state with S3 and DynamoDB
+- Splitting into reusable child modules
+
+---
+
+## Learning path
+
+This project is part of a DevOps learning journey. Related next steps:
+
+- Add a remote S3 backend for state management
+- Replace the `user_data` bootstrap with Ansible
+- Add a CI/CD pipeline (GitHub Actions) to run `terraform plan` on pull requests
+- Deploy a second private service and route traffic through an internal load balancer
